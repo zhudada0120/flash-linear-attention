@@ -210,11 +210,18 @@ else:
             return contextlib.nullcontext()
 
 
-def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_multibuffer: int = 1) -> dict:
+def ascend_compile_kwargs(
+    *,
+    blacklist_auto_blockify: bool = False,
+    workspace_multibuffer: int = 1,
+    enable_dynamic_cv_pipeline: bool = True,
+) -> dict:
     """Return NPU Triton launch kwargs that disable auto-multi-buffer.
 
     Empty on non-NPU devices. When ``blacklist_auto_blockify`` is set, also
     disable AutoBlockify if the installed compiler accepts that override.
+    ``enable_dynamic_cv_pipeline=False`` opts a single kernel out of DynamicCV
+    (ssbuffer); the default leaves the compiler default (on for 910/950) intact.
     """
     if not IS_NPU:
         return {}
@@ -227,6 +234,10 @@ def ascend_compile_kwargs(*, blacklist_auto_blockify: bool = False, workspace_mu
     # BiShengIR 2.0 pipelines CV workspaces 4 slots deep by default, overflowing the 192KB UB.
     if 'set_workspace_multibuffer' in fields:
         kwargs['set_workspace_multibuffer'] = workspace_multibuffer
+    # DynamicCV (ssbuffer) replicates Cube/Vector buffers; only kernels whose UB
+    # budget cannot hold the replicas opt out via enable_dynamic_cv_pipeline=False.
+    if not enable_dynamic_cv_pipeline and 'enable_dynamic_cv_pipeline' in fields:
+        kwargs['enable_dynamic_cv_pipeline'] = False
     blacklist_field = fields.get('has_auto_blockify_blacklist_op')
     if blacklist_auto_blockify and blacklist_field is not None and blacklist_field.init:
         kwargs['has_auto_blockify_blacklist_op'] = True

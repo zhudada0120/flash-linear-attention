@@ -151,10 +151,13 @@ def _launch_wy_kernel(
             kernel[(nt_len, bh_len)](**launch_opts, **kernel_kwargs)
 
 
-def launch_wy_core_grid(kernel, *, task_num: int, kernel_kwargs: dict) -> None:
+def launch_wy_core_grid(kernel, *, task_num: int, kernel_kwargs: dict, compile_opts: dict | None = None) -> None:
     num_core = min(get_npu_properties()["num_aicore"], max(1, task_num))
     # disable auto-multi-buffer on this core-grid launch
-    kernel[(num_core,)](task_num=task_num, num_core=num_core, **ascend_compile_kwargs(), **kernel_kwargs)
+    kernel[(num_core,)](
+        task_num=task_num, num_core=num_core,
+        **ascend_compile_kwargs(**(compile_opts or {})), **kernel_kwargs,
+    )
 
 
 def _varlen_chunk_passes(cu_seqlens, chunk_indices, chunk_size):
@@ -165,10 +168,12 @@ def _varlen_chunk_passes(cu_seqlens, chunk_indices, chunk_size):
     return [(indices, is_tail) for indices, is_tail in ((full, False), (tail, True)) if indices is not None]
 
 
-def _launch_wy_core_full_tail(kernel, *, task_num: int, kernel_kwargs: dict, feature_mask: bool) -> None:
+def _launch_wy_core_full_tail(
+    kernel, *, task_num: int, kernel_kwargs: dict, feature_mask: bool, compile_opts: dict | None = None,
+) -> None:
     cu_seqlens = kernel_kwargs.get('cu_seqlens')
     if cu_seqlens is None or torch.npu.is_current_stream_capturing():
-        launch_wy_core_grid(kernel, task_num=task_num, kernel_kwargs=kernel_kwargs)
+        launch_wy_core_grid(kernel, task_num=task_num, kernel_kwargs=kernel_kwargs, compile_opts=compile_opts)
         return
     for chunk_indices, is_tail in _varlen_chunk_passes(
         cu_seqlens, kernel_kwargs['chunk_indices'], kernel_kwargs['BT'],
@@ -181,7 +186,7 @@ def _launch_wy_core_full_tail(kernel, *, task_num: int, kernel_kwargs: dict, fea
         }
         if 'MASK_T' in kwargs:
             kwargs['MASK_T'] = is_tail
-        launch_wy_core_grid(kernel, task_num=pass_task_num, kernel_kwargs=kwargs)
+        launch_wy_core_grid(kernel, task_num=pass_task_num, kernel_kwargs=kwargs, compile_opts=compile_opts)
 
 
 def _launch_wy_kernel_full_tail(
@@ -1041,9 +1046,12 @@ def prepare_wy_repr_bwd_npu(
     )
     core_base = dict(B=B, **base)
     task_num = NT * B * HV
+    # DynamicCV inflates these bwd wy kernels past the UB budget for every tile
+    # (2889728/2286080-bit demands, BK-immune); opt them out until fixed upstream.
     launch_wy_core_grid(
         prepare_wy_repr_bwd_kv_npu,
         task_num=task_num,
+        compile_opts=dict(enable_dynamic_cv_pipeline=False),
         kernel_kwargs=dict(
             k=k, v=v, beta=beta_arg, g=g_k_arg, A=A, dw=dw, du=du, dA=dA_scr,
             dk=dk, dv=dv, db=db, dg=dg_arg,
@@ -1090,6 +1098,7 @@ def prepare_wy_repr_bwd_npu(
     _launch_wy_core_full_tail(
         prepare_wy_repr_bwd_finalize_k_npu,
         task_num=task_num,
+        compile_opts=dict(enable_dynamic_cv_pipeline=False),
         kernel_kwargs=dict(
             k=k, beta=beta_arg, dA_out=dA_out, dk=dk, db=db,
             H=H, HV=HV, K=K, BK=BK_FIN, BETA_T_CONTIG=beta_t_contig, DB_T_CONTIG=db_t_contig,
